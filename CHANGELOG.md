@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- **Keychron M6 support** — battery level of the M6 through its Keychron Link 2.4 GHz receiver (`3434:d030` Type-A, `3434:d031` Type-C). The receiver does not answer battery requests; it pushes input report `0x54` (`e2 ... <percent> ...`) when the mouse connects or wakes, so the last reading is cached in the user runtime directory and kept while the mouse sleeps. The paired mouse is identified through the receiver's slot query, which names the row "Keychron M6" (M1/M2/M3/M7 share the same protocol). Related to issue #48
+- **Keychron M6 support** — battery level of the M6 through its Keychron Link 2.4 GHz receiver (`3434:d030` Type-A, `3434:d031` Type-C). The receiver does not answer battery requests; it pushes input report `0x54` (`e2 ... <percent> ...`) when the mouse connects or wakes, so the last reading is cached in the user runtime directory and kept while the mouse sleeps. The paired mouse is identified through the receiver's slot query, which names the row "Keychron M6" (M1/M2/M3/M7 share the same protocol). Related to issues #48 and #80
 - **French translation** — complete `fr` catalog with the compiled `.mo` file and localized plasmoid name, category and description
 - **Spanish translation** — complete `es` catalog with the compiled `.mo` file and localized plasmoid name, category and description
 - **Arabic translation** — complete `ar` catalog with the compiled `.mo` file and localized plasmoid name, category and description

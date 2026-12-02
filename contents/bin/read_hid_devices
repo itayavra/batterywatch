@@ -36,8 +36,8 @@ HID_BUFFER_SIZE = 64
 FEATURE_TIMEOUT_SEC = 2
 
 # The Keychron Link receiver only pushes its battery report when the mouse
-# connects or wakes, so a read waits for the next wake. Once a reading is
-# captured it is cached; a fresh cache is shown without waiting again.
+# connects or wakes. A detached listener owns that event node and caches the
+# reading, so the helper never has to wait for the next wake.
 KEYCHRON_LINK_EVENT_TIMEOUT_SEC = 3
 # Cache directory; tests redirect this to a sandbox dir.
 CACHE_DIR = None
@@ -1139,6 +1139,12 @@ def keychron_link_listen(event_path, cache_key):
         return
 
     try:
+        # Open the event node before doing anything else: the wake event is
+        # one-shot, and a report sent before the node is open is lost.
+        fd = os.open(event_path, os.O_RDONLY | os.O_NONBLOCK)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+
         name = os.path.basename(event_path)
         parsed = parse_uevent(f"/sys/class/hidraw/{name}/device/uevent")
         slot_path = None
@@ -1146,9 +1152,6 @@ def keychron_link_listen(event_path, cache_key):
             vid, pid, _, _, phys = parsed
             slot_path = sibling_hidraw_path(phys, vid, pid, KEYCHRON_LINK_SLOT_IFACE)
 
-        fd = os.open(event_path, os.O_RDONLY | os.O_NONBLOCK)
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
         deadline = time.monotonic() + KEYCHRON_LINK_LISTENER_LIFETIME_SEC
         last_slot = 0.0
 
