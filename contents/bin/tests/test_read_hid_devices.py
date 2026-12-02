@@ -9,6 +9,9 @@ sysfs + hidraw devices and verifies every behavior the widget depends on:
                   charging decode, wired d048, no-reply handling (device
                   dropped, stateless per run), blocked reporting, dynamic
                   udev rule generation.
+  Keychron Link:  (M1/M2/M3/M6/M7) pushed 0x54 battery event, slot query on
+                  interface 3 (M6 pid d03f), event-node discovery, last-reading
+                  cache between runs, blocked reporting, udev rule variants.
   Azoth (ROG):    Wired, standard 2.4 GHz, and OMNI request-response
                   transports; their control-interface targeting, battery and
                   charging-state decode, blocked reporting, and udev rules.
@@ -143,11 +146,18 @@ def fake_osopen(path, flags):
 def fake_write(fd, data):
     scenario["writes"].append(fd)
     scenario["write_data"].append(bytes(data))
+    # A slot-query request makes its reply available, as the real receiver does.
+    if fd == scenario.get("slot_fd") and bytes(data)[:2] == b"\x00\xb2":
+        scenario.setdefault("reply_by_fd", {}).setdefault(fd, []).append(
+            scenario["slot_reply"])
     return len(data)
 
 def fake_read(fd, size):
     scenario["reads"].append(fd)
     scenario["read_sizes"].append(size)
+    per_fd = scenario.get("reply_by_fd", {})
+    if fd in per_fd:
+        return bytes(per_fd[fd].pop(0)) if per_fd[fd] else b""
     if fd == scenario["reply_fd"]:
         if scenario["reply_queue"]:
             return bytes(scenario["reply_queue"].pop(0))
@@ -163,6 +173,10 @@ class FakePoller:
         if fd in self.reg:
             self.reg.remove(fd)
     def poll(self, timeout_ms):
+        per_fd = scenario.get("reply_by_fd", {})
+        for fd in self.reg:
+            if fd in per_fd and per_fd[fd]:
+                return [(fd, select.POLLIN)]
         for fd in self.reg:
             if fd == scenario["reply_fd"]:
                 # pending data only: a queued sequence, or the standing reply buffer
@@ -189,6 +203,54 @@ def install_m5_scenario(pid="0000D028", name="Keychron Keychron Ultra-Link 8K", 
     scenario["reply_buf"] = bytearray(64)
     scenario["reply_queue"] = []
     scenario["reply_fd"] = 306
+
+# ── Keychron Link (3434:d030) ──────────────────────────────────────────────
+# Four interfaces: mouse (0), event channel (1), keyboard (2), slot query (3).
+KEYCHRON_LINK_EVENT_FD = 303
+KEYCHRON_LINK_SLOT_FD = 305
+
+def keychron_link_uevent(node, iface):
+    return ("DRIVER=hid-generic\nHID_ID=0003:00003434:0000D030\n"
+            "HID_NAME=Keychron Keychron Link\n"
+            f"HID_PHYS=usb-0000:00:14.0-6/input{iface}\nHID_UNIQ=\n")
+
+def keychron_link_event(battery=76, status=0xE2, link=1, power=0):
+    # Captured layout: 54 e2 01 <link> <power> <battery> 02 02 ...
+    return bytes([0x54, status, 0x01, link, power, battery, 0x02, 0x02]) + bytes(12)
+
+def keychron_link_slot_reply(pid=0xD03F, connected=True):
+    return bytes([0xB2, 0x01, 0x34, 0x34, pid & 0xFF, pid >> 8,
+                  int(connected)]) + bytes(25)
+
+def install_keychron_link_scenario(with_blocked=False, battery=76,
+                                   connected=True, event=None):
+    scenario["uevents"] = {
+        "hidraw2": keychron_link_uevent("hidraw2", 0),
+        "hidraw3": keychron_link_uevent("hidraw3", 1),
+        "hidraw4": keychron_link_uevent("hidraw4", 2),
+        "hidraw5": keychron_link_uevent("hidraw5", 3),
+    }
+    scenario["fake_devs"] = {"/dev/hidraw2": 302, "/dev/hidraw3": 303,
+                             "/dev/hidraw4": 304, "/dev/hidraw5": 305}
+    scenario["deny"] = with_blocked
+    scenario["writes"] = []
+    scenario["write_data"] = []
+    scenario["reads"] = []
+    scenario["read_sizes"] = []
+    scenario["open_flags"] = []
+    scenario["descriptors"] = {}
+    scenario["descriptor_reads"] = 0
+    scenario["reply_buf"] = bytearray(0)
+    scenario["reply_queue"] = []
+    scenario["reply_fd"] = None
+    scenario["slot_fd"] = KEYCHRON_LINK_SLOT_FD
+    scenario["slot_reply"] = keychron_link_slot_reply(connected=connected)
+    scenario["reply_by_fd"] = {
+        KEYCHRON_LINK_EVENT_FD: [event or keychron_link_event(battery)],
+    }
+
+def set_keychron_link_event(event):
+    scenario["reply_by_fd"][KEYCHRON_LINK_EVENT_FD] = [event] if event else []
 
 def install_sc2_scenario():
     scenario["uevents"] = {
@@ -476,6 +538,26 @@ def sandboxed_rules():
         yield rules_dir
     finally:
         rhd.UDEV_RULES_DIR = orig
+
+@contextlib.contextmanager
+def sandboxed_cache():
+    # Keychron Link readings are cached between helper runs; keep tests isolated.
+    orig = rhd.CACHE_DIR
+    rhd.CACHE_DIR = tempfile.mkdtemp()
+    try:
+        yield rhd.CACHE_DIR
+    finally:
+        rhd.CACHE_DIR = orig
+
+@contextlib.contextmanager
+def no_listener():
+    # Unit tests never start the detached listener subprocess.
+    orig = rhd.start_keychron_listener
+    rhd.start_keychron_listener = lambda dev: None
+    try:
+        yield
+    finally:
+        rhd.start_keychron_listener = orig
 
 @contextlib.contextmanager
 def simulate_env():
@@ -1139,14 +1221,16 @@ def test_is_blocked_uses_effective_variant_schema_open_mode():
 def test_udev_rule_path_is_vid_wide():
     assert rhd.udev_rule_path(0x3434) == "/etc/udev/rules.d/70-batterywatch-hid-3434.rules"
 
-def test_m5_rule_covers_both_variants():
+def test_keychron_vid_rule_covers_every_variant():
     rule = rhd.udev_rule_for(0x3434)
-    assert rule.count('ATTRS{idProduct}') == 2, "one line per variant"
-    assert 'ATTRS{idProduct}=="d028"' in rule
-    assert 'ATTRS{idProduct}=="d048"' in rule
+    assert rule.count('ATTRS{idProduct}') == 6, "M5 (2) + Keychron Link (4)"
+    for pid in ("d028", "d048", "d030", "d031"):
+        assert f'ATTRS{{idProduct}}=="{pid}"' in rule
+    assert rule.count('ATTRS{idProduct}=="d030"') == 2, "event + slot interfaces"
+    assert rule.count('ATTRS{idProduct}=="d031"') == 2, "event + slot interfaces"
 
-def test_m5_rule_uses_write_mode():
-    assert rhd.udev_rule_for(0x3434).count('MODE="0660"') == 2
+def test_keychron_vid_rule_uses_write_mode():
+    assert rhd.udev_rule_for(0x3434).count('MODE="0660"') == 6
 
 def test_sc2_rule_uses_read_only_mode():
     assert rhd.udev_rule_for(0x28de).count('MODE="0440"') == 2
@@ -1174,7 +1258,10 @@ def test_udev_rule_matches_each_variant_interface():
     assert 'ENV{ID_USB_INTERFACE_NUM}=="01"' in by_pid["1a83"][0]
     assert 'ENV{ID_USB_INTERFACE_NUM}=="01"' in by_pid["1a85"][0]
     assert 'ENV{ID_USB_INTERFACE_NUM}=="02"' in by_pid["1ace"][0]
-    assert rhd.udev_rule_for(0x3434).count('ENV{ID_USB_INTERFACE_NUM}=="04"') == 2
+    keychron = rhd.udev_rule_for(0x3434)
+    assert keychron.count('ENV{ID_USB_INTERFACE_NUM}=="04"') == 2, "M5 variants"
+    assert keychron.count('ENV{ID_USB_INTERFACE_NUM}=="01"') == 2, "Link event interfaces"
+    assert keychron.count('ENV{ID_USB_INTERFACE_NUM}=="03"') == 2, "Link slot interfaces"
     sc2 = rhd.udev_rule_for(0x28DE)
     assert 'ATTRS{idProduct}=="1302", ENV{ID_USB_INTERFACE_NUM}=="00"' in sc2
     assert 'ATTRS{idProduct}=="1304", ENV{ID_USB_INTERFACE_NUM}=="02"' in sc2
@@ -1185,7 +1272,9 @@ def test_udev_rule_imports_usb_id_before_matching_the_interface():
     lines = rhd.udev_rule_for(0x3434).split("\n")
     assert lines[0] == ('SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", '
                         'ENV{ID_USB_INTERFACE_NUM}=="", IMPORT{builtin}="usb_id"')
-    assert all('ENV{ID_USB_INTERFACE_NUM}=="04"' in line for line in lines[1:])
+    interfaces = {re.search(r'ENV\{ID_USB_INTERFACE_NUM\}==("..")', line).group(1)
+                  for line in lines[1:]}
+    assert interfaces == {'"01"', '"03"', '"04"'}, interfaces
 
 def test_udev_rule_without_interface_has_no_interface_match():
     rule = rhd.udev_rule_for(0x1532)
@@ -1222,6 +1311,8 @@ def test_emitted_command_writes_one_file_covering_every_variant():
             rule = f.read()
         assert 'ATTRS{idProduct}=="d028"' in rule
         assert 'ATTRS{idProduct}=="d048"' in rule
+        assert 'ATTRS{idProduct}=="d030"' in rule
+        assert 'ATTRS{idProduct}=="d031"' in rule
         assert rule.count(rhd.UDEV_HEADER) == 1
 
 def test_udev_rule_exists_is_vid_wide():
@@ -1387,6 +1478,154 @@ def test_descriptor_read_only_for_usage_page_pids():
         rhd.find_devices()
     assert scenario["descriptor_reads"] == 1, f"vendor device reads exactly one: {scenario['descriptor_reads']}"
 
+
+# ══════════════════════════════════════════════════════════════════════════
+# Keychron Link (3434:d030/d031): pushed 0x54 event + slot query + cache
+# ══════════════════════════════════════════════════════════════════════════
+def test_keychron_link_parses_captured_event():
+    # Captured from the real M6 on a Keychron Link receiver (67%).
+    capture = bytes.fromhex("54 e2 01 02 00 43 02 00") + bytes(12)
+    assert rhd._keychron_link_parse({0x54: capture}) == {
+        "percentage": 67, "charging": None}
+    assert rhd._keychron_link_parse({0x54: keychron_link_event(76)}) == {
+        "percentage": 76, "charging": None}
+
+def test_keychron_link_ignores_other_reports():
+    for buf in (
+        keychron_link_event(76, status=0xE4),          # command reply
+        keychron_link_event(76)[:7],                    # too short
+        keychron_link_event(101),                       # percent out of range
+        bytes([0x03, 0x00, 0x01]) + bytes(5),           # mouse report
+    ):
+        assert rhd._keychron_link_parse({0x54: buf}) is rhd.KEEP_READING, buf.hex()
+    # DPI/polling-rate bytes vary with the configuration; they must not reject
+    # a valid battery frame (the real M6 capture has 0x00 in the last byte).
+    for tail in (0x00, 0x02, 0x03):
+        buf = bytearray(keychron_link_event(76))
+        buf[7] = tail
+        assert rhd._keychron_link_parse({0x54: bytes(buf)}) == {
+            "percentage": 76, "charging": None}, hex(tail)
+
+def test_keychron_link_parses_slot_reply():
+    assert rhd.parse_keychron_link_slots(keychron_link_slot_reply()) == (0xD03F, True)
+    assert rhd.parse_keychron_link_slots(
+        keychron_link_slot_reply(connected=False)) == (0xD03F, False)
+    # two slots, the first from another vendor
+    two = (bytes([0xB2, 0x02])
+           + bytes([0x34, 0x12, 0x01, 0x00, 0x01])
+           + bytes([0x34, 0x34, 0x3F, 0xD0, 0x01]))
+    assert rhd.parse_keychron_link_slots(two) == (0xD03F, True)
+    for bad in (b"", b"\xB2", bytes([0xB2, 0x00]),
+                bytes([0xB2, 0x01, 0x34, 0x34, 0x3F])):
+        assert rhd.parse_keychron_link_slots(bad) is None, bad.hex()
+
+def test_keychron_link_model_names():
+    assert rhd.keychron_link_model_name(0xD03F) == "Keychron M6"
+    assert rhd.keychron_link_model_name(0xD033) == "Keychron M3"
+    assert rhd.keychron_link_model_name(0x1234) == "Keychron mouse"
+
+def test_keychron_link_discovery_uses_event_node():
+    install_keychron_link_scenario()
+    devs = rhd.find_devices()
+    assert len(devs) == 1, devs
+    dev = devs[0]
+    assert dev.devpath == "/dev/hidraw3", f"event interface must be read, got {dev.devpath}"
+    assert dev.pid == 0xD030
+    assert dev.serial == "usb-0000:00:14.0-6"
+    assert dev.desc.name == "Keychron Link mouse"
+    assert rhd.match_device(0x3434, 0xD030, 0, set()) is None, "mouse interface is not it"
+    assert rhd.match_device(0x3434, 0xD030, 2, set()) is None, "keyboard interface is not it"
+    assert rhd.match_device(0x3434, 0xD030, 1, set()) is not None
+    assert rhd.match_device(0x3434, 0xD030, 3, set()) is not None
+
+def test_keychron_link_reads_pushed_event():
+    install_keychron_link_scenario(battery=76)
+    dev = rhd.find_devices()[0]
+    assert rhd.read_status(dev) == {"percentage": 76, "charging": None}
+    assert scenario["writes"] == [], f"event stream must not write: {scenario['writes']!r}"
+    assert scenario["open_flags"] == [os.O_RDONLY | os.O_NONBLOCK]
+
+def test_keychron_link_skips_a_command_reply_then_reads_the_event():
+    install_keychron_link_scenario()
+    set_keychron_link_event(None)
+    scenario["reply_by_fd"][KEYCHRON_LINK_EVENT_FD] = [
+        keychron_link_event(76, status=0xE4),
+        keychron_link_event(88),
+    ]
+    dev = rhd.find_devices()[0]
+    assert rhd.read_status(dev) == {"percentage": 88, "charging": None}
+
+def test_keychron_link_slot_query_returns_paired_mouse():
+    install_keychron_link_scenario()
+    dev = rhd.find_devices()[0]
+    assert rhd.keychron_link_slots(dev) == (0xD03F, True)
+    assert scenario["write_data"][-1] == b"\x00\xB2" + bytes(31)
+    assert scenario["open_flags"][-1] == os.O_RDWR | os.O_NONBLOCK
+
+def test_keychron_link_records_captured_event_and_rejects_out_of_range():
+    with sandboxed_cache():
+        key = "keychron-link:3434:d030:test"
+        capture = bytes.fromhex("54 e2 01 02 00 43 02 00") + bytes(12)
+        assert rhd.keychron_link_record_event(key, capture) is True
+        entry = rhd.read_cache()[key]
+        assert entry["percentage"] == 67
+        assert entry["charging"] is None
+        assert entry["connected"] is True
+        assert "updated" in entry
+        assert rhd.keychron_link_record_event(key, keychron_link_event(101)) is False
+        assert rhd.read_cache()[key]["percentage"] == 67, "rejected frame keeps the last value"
+
+def test_keychron_link_listener_lock():
+    with sandboxed_cache():
+        assert rhd.keychron_link_listener_running() is False
+        with open(rhd.keychron_link_lock_path(), "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                assert rhd.keychron_link_listener_running() is True
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        assert rhd.keychron_link_listener_running() is False
+
+def test_keychron_link_entry_reads_listener_cache():
+    with sandboxed_cache(), no_listener():
+        install_keychron_link_scenario()
+        dev = rhd.find_devices()[0]
+        rhd.write_cache({rhd.keychron_link_cache_key(dev): {
+            "name": "Keychron M6",
+            "mouse_pid": "d03f",
+            "percentage": 67,
+            "charging": None,
+            "connected": True,
+            "updated": 1,
+        }})
+        entry = rhd._device_entry(dev)
+        assert entry == {
+            "name": "Keychron M6",
+            "serial": "usb-0000:00:14.0-6",
+            "percentage": 67,
+            "charging": None,
+            "deviceType": "mouse",
+        }, entry
+        assert scenario["reads"] == [] and scenario["writes"] == [], \
+            "the helper must not read or write the device; the listener owns it"
+
+def test_keychron_link_entry_without_event_returns_none():
+    with sandboxed_cache(), no_listener():
+        install_keychron_link_scenario()
+        dev = rhd.find_devices()[0]
+        assert rhd._device_entry(dev) is None
+        assert rhd.read_cache() == {}
+
+def test_keychron_link_blocked_entry_reports_udev_command():
+    with sandboxed_cache(), no_listener():
+        install_keychron_link_scenario(with_blocked=True)
+        dev = rhd.find_devices()[0]
+        entry = rhd._device_entry(dev)
+        assert entry["blocked"] is True
+        assert entry["name"] == "Keychron Link mouse"
+        assert entry["vid"] == "3434" and entry["pid"] == "d030"
+        assert entry["deviceType"] == "mouse"
+        assert entry["unblock_command"] == rhd.udev_unblock_command(0x3434)
 
 # ══════════════════════════════════════════════════════════════════════════
 # SC2: stream read (no request)
