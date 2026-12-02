@@ -25,6 +25,7 @@ import re
 import select
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from enum import Enum
@@ -33,6 +34,13 @@ from typing import NamedTuple, Callable
 TIMEOUT_SEC = 10
 HID_BUFFER_SIZE = 64
 FEATURE_TIMEOUT_SEC = 2
+
+# The Keychron Link receiver only pushes its battery report when the mouse
+# connects or wakes, so a read waits for the next wake. Once a reading is
+# captured it is cached; a fresh cache is shown without waiting again.
+KEYCHRON_LINK_EVENT_TIMEOUT_SEC = 3
+# Cache directory; tests redirect this to a sandbox dir.
+CACHE_DIR = None
 
 # Diagnostic logging. With --debug, helper emits stderr lines (never interfering
 # with the JSON on stdout) so a found-but-silent device is visible instead of
@@ -89,13 +97,14 @@ class InputStreamSchema(NamedTuple):
     charge:       DataPos                         # Where to look for battery charge
     charge_range: tuple[int, int] | None          # Battery charge min, max; None = battery is already reported in %
     status:       DataPos | ChargingStates | None # Charging: direct byte (DataPos), derived from state ID (ChargingStates), or unsupported (None)
+    timeout:      float = TIMEOUT_SEC             # How long to wait for the next report
 
     def rejection_reason(self, buf) -> str | None:
         # Nothing to match against: a stream has no request to answer
         return None
 
     def poll_timeout(self) -> float:
-        return TIMEOUT_SEC
+        return self.timeout
 
 # One step in an ordered RequestSchema exchange.  The generic executor knows
 # only the semantic key and report ID; protocol-specific correlation belongs
@@ -155,8 +164,82 @@ class FeatureReportSchema(NamedTuple):
     settle:       float = 0.05                # pause before reading the reply back
     timeout:      float = FEATURE_TIMEOUT_SEC # deadline for the isolated exchange
 
+# ── Keychron Link receiver (older M-series mice: M1/M2/M3/M6/M7) ──────────
+# The receiver never answers a battery request. Interface 1 pushes input
+# report 0x54 when the mouse connects or wakes:
+#
+#   54 e2 01 <connect> <power state> <battery %> 02 02 ...
+#
+# A real M6 capture is `54 e2 01 02 00 43 02 00 ...` (67%): the bytes after
+# the battery vary with the polling-rate/DPI config, so only the event ID and
+# the 0..100 range are stable. Interface 3 (raw HID, unnumbered 32-byte
+# reports) answers output report 0xB2 with the paired slots:
+#
+#   b2 <n> [<vid lo> <vid hi> <pid lo> <pid hi> <connected>] * n
+#
+# which is how the mouse model (and the Keychron M6 PID d03f) is resolved.
+KEYCHRON_VID = 0x3434
+KEYCHRON_LINK_EVENT_IFACE = 1
+KEYCHRON_LINK_SLOT_IFACE = 3
+KEYCHRON_LINK_EVENT_REPORT = 0x54
+KEYCHRON_LINK_EVENT_STATUS = 0xE2
+KEYCHRON_LINK_BATTERY_BYTE = 5      # full report buffer, report ID included
+KEYCHRON_LINK_SLOT_QUERY = 0xB2
+KEYCHRON_LINK_LISTENER_LIFETIME_SEC = 3600
+KEYCHRON_LINK_SLOT_TIMEOUT_SEC = 0.5
+KEYCHRON_LINK_MODELS = {
+    0xD03F: "Keychron M6",
+    0xD032: "Keychron M3",
+    0xD033: "Keychron M3",
+    0xD035: "Keychron M1",
+    0xD03B: "Keychron M2",
+    0xD03D: "Keychron M2 mini",
+    0xD036: "Keychron M3 mini",
+    0xD03E: "Keychron M3 mini",
+    0xD044: "Keychron M7",
+}
+
+class KeychronLinkSchema(NamedTuple):
+    event_report: int = KEYCHRON_LINK_EVENT_REPORT
+    battery_byte: int = KEYCHRON_LINK_BATTERY_BYTE
+    slot_query:   int = KEYCHRON_LINK_SLOT_QUERY
+    slot_iface:   int = KEYCHRON_LINK_SLOT_IFACE
+
+def keychron_link_model_name(pid):
+    return KEYCHRON_LINK_MODELS.get(pid, "Keychron mouse")
+
+def _keychron_link_parse(buffers):
+    buf = buffers[KEYCHRON_LINK_EVENT_REPORT]
+    # Only the event ID and the percentage range are stable across firmware
+    # and polling-rate settings. Other 0x54 notifications (e.g. the e4 command
+    # replies) are not battery frames, so keep waiting for a real one.
+    if len(buf) < 8 or buf[1] != KEYCHRON_LINK_EVENT_STATUS:
+        return KEEP_READING
+    if buf[KEYCHRON_LINK_BATTERY_BYTE] > 100:
+        return KEEP_READING
+    # The event's power-state byte is not reliably "charging": like the
+    # kernel driver and whiskerd, leave charging unknown for other providers.
+    return {"percentage": buf[KEYCHRON_LINK_BATTERY_BYTE], "charging": None}
+
+# Reply of the interface-3 slot query -> (mouse pid, connected) or None
+def parse_keychron_link_slots(buf):
+    if len(buf) < 2 or buf[0] != KEYCHRON_LINK_SLOT_QUERY:
+        return None
+    for index in range(min(buf[1], 5)):
+        offset = 2 + 5 * index
+        if offset + 5 > len(buf):
+            break
+        vid = int.from_bytes(buf[offset:offset + 2], "little")
+        if vid != KEYCHRON_VID:
+            continue
+        pid = int.from_bytes(buf[offset + 2:offset + 4], "little")
+        return pid, buf[offset + 4] != 0
+    return None
+
 # Both request-style schemas send a packet, so their node must be opened R/W
 def needs_write(schema):
+    if isinstance(schema, KeychronLinkSchema):
+        return True     # the slot query needs the interface, the event is read-only
     return isinstance(schema, (RequestSchema, FeatureReportSchema))
 
 # All DataPos referenced by a schema
@@ -204,7 +287,7 @@ class Device(NamedTuple):
     device_type:    DeviceType                           # "gamepad", "mouse" etc. see DeviceUtils.js for all supported types
     vid:            int                                  # Vendor ID
     variants:       tuple[DeviceVariant, ...]            # VID, PID, iface used by device - used as path for where to look up device data
-    source:         InputStreamSchema | RequestSchema | FeatureReportSchema  # How power is read
+    source:         InputStreamSchema | RequestSchema | FeatureReportSchema | KeychronLinkSchema  # How power is read
     parse:          Callable | None                      # Custom parser: parse(buffers) -> {"percentage", "charging"} | None | KEEP_READING (not a battery frame, keep waiting); None = generic interpret()
     serial_resolver: Callable | None = None              # Optional resolver(path, vid, pid, uevent_fields) -> serial
 
@@ -433,6 +516,22 @@ KNOWN_DEVICES = [
         ),
     ),
     Device(
+        # The older 1K "Keychron Link" receiver pairs M1/M2/M3/M6/M7 mice.
+        # Both variants are registered so the VID-wide udev rule grants access
+        # to the event interface (1) and the slot-query interface (3).
+        name="Keychron Link mouse",
+        device_type=DeviceType.MOUSE,
+        vid=KEYCHRON_VID,
+        variants=(
+            DeviceVariant(0xd030, KEYCHRON_LINK_EVENT_IFACE),   # Keychron Link Type-A
+            DeviceVariant(0xd030, KEYCHRON_LINK_SLOT_IFACE),
+            DeviceVariant(0xd031, KEYCHRON_LINK_EVENT_IFACE),   # Keychron Link Type-C
+            DeviceVariant(0xd031, KEYCHRON_LINK_SLOT_IFACE),
+        ),
+        source=KeychronLinkSchema(),
+        parse=_keychron_link_parse,
+    ),
+    Device(
         name="Steam Controller 2",
         device_type=DeviceType.GAMEPAD,
         vid=0x28DE,
@@ -595,7 +694,7 @@ class FoundDevice(NamedTuple):
     serial:  str
     desc:    Device
     pid:     int       # Product ID that actually matched (from sysfs)
-    source:  InputStreamSchema | RequestSchema | FeatureReportSchema
+    source:  InputStreamSchema | RequestSchema | FeatureReportSchema | KeychronLinkSchema
 
 # ══════════════════════════════════════════════════════════════════════════
 # hid - sysfs discovery + hidraw I/O
@@ -668,6 +767,104 @@ def parse_uevent(path):
         iface = int(m.group(2)) if m.group(2) else -1
 
     return vid, pid, iface, fields, phys
+
+# Finds the hidraw node of another interface of the same physical device.
+# The Keychron Link receiver spreads its event channel (interface 1) and slot
+# query (interface 3) over two nodes that share HID_PHYS.
+def sibling_hidraw_path(phys, vid, pid, iface):
+    if not phys:
+        return None
+    try:
+        entries = os.listdir("/sys/class/hidraw")
+    except OSError:
+        return None
+    for name in entries:
+        if name.startswith("."):
+            continue
+        parsed = parse_uevent(f"/sys/class/hidraw/{name}/device/uevent")
+        if parsed is None:
+            continue
+        node_vid, node_pid, node_iface, _, node_phys = parsed
+        if (node_vid == vid and node_pid == pid
+                and node_iface == iface and node_phys == phys):
+            return f"/dev/{name}"
+    return None
+
+# Asks a Keychron Link slot interface for its paired slots.
+def keychron_link_slots_at(path, query=KEYCHRON_LINK_SLOT_QUERY):
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as e:
+        debug(f"Keychron Link: open({path}, O_RDWR) for slot query failed: {e}")
+        return None
+
+    try:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        # Drop stale reports so an earlier 0x54 cannot be mistaken for the reply
+        while poller.poll(0):
+            try:
+                os.read(fd, HID_BUFFER_SIZE)
+            except OSError:
+                break
+
+        request = bytearray(1 + 32)   # report ID 0 + 32-byte raw HID payload
+        request[1] = query
+        debug(f"Keychron Link: write {hexbuf(request)} ({len(request)} bytes) "
+              f"[slots]")
+        try:
+            written = os.write(fd, request)
+        except OSError as e:
+            debug(f"Keychron Link: slot query write failed: {e}")
+            return None
+        if written != len(request):
+            debug(f"Keychron Link: short slot query write: "
+                  f"{written} of {len(request)} bytes")
+            return None
+
+        deadline = time.monotonic() + KEYCHRON_LINK_SLOT_TIMEOUT_SEC
+        while True:
+            timeout_ms = int((deadline - time.monotonic()) * 1000)
+            if timeout_ms <= 0:
+                debug(f"Keychron Link: no slot reply within "
+                      f"{KEYCHRON_LINK_SLOT_TIMEOUT_SEC:g}s ({path})")
+                return None
+            events = poller.poll(timeout_ms)
+            if not events:
+                return None
+            _, revents = events[0]
+            if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                debug(f"Keychron Link: slot query device error "
+                      f"(poll flags {revents:#x})")
+                return None
+            if not (revents & select.POLLIN):
+                continue
+            try:
+                buf = os.read(fd, HID_BUFFER_SIZE)
+            except OSError as e:
+                debug(f"Keychron Link: slot query read failed: {e}")
+                return None
+            if not buf:
+                continue
+            debug(f"Keychron Link: received {hexbuf(buf)} ({len(buf)} bytes) "
+                  f"[slots]")
+            slots = parse_keychron_link_slots(buf)
+            if slots is not None:
+                return slots
+    finally:
+        os.close(fd)
+
+# Asks the receiver for its paired slots and resolves the mouse model. The
+# receiver answers this while the mouse sleeps, unlike the pushed battery
+# event, so it is the reliable way to identify an M6.
+def keychron_link_slots(dev):
+    schema = dev.source if isinstance(dev.source, KeychronLinkSchema) else KeychronLinkSchema()
+    path = sibling_hidraw_path(dev.serial, dev.desc.vid, dev.pid, schema.slot_iface)
+    if path is None:
+        debug(f"{dev.desc.name}: no interface {schema.slot_iface} node "
+              f"for slot query ({dev.serial})")
+        return None
+    return keychron_link_slots_at(path, schema.slot_query)
 
 # Walks a raw HID report descriptor for its usage pages. Item byte: bits 0-1
 # size (0/1/2/4), bits 2-3 type (0 Main, 1 Global, 2 Local), bits 4-7 tag.
@@ -822,6 +1019,207 @@ def udev_unblock_command(vid):
         f"sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw"
     )
 
+# ══════════════════════════════════════════════════════════════════════════
+# cache - last pushed reading, shared between helper runs
+# ══════════════════════════════════════════════════════════════════════════
+# Most devices answer on request, so the helper can stay stateless. The
+# Keychron Link only pushes its battery on wake; cache that reading so a run
+# that misses the next wake can still show it. The file lives in the user's
+# runtime dir (RAM) and is written atomically.
+def cache_dir():
+    if CACHE_DIR is not None:
+        return CACHE_DIR
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    path = os.path.join(base, f"batterywatch-{os.getuid()}")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError:
+        pass    # read/write_cache() fall back to no cache
+    return path
+
+def cache_path():
+    return os.path.join(cache_dir(), "hid-cache.json")
+
+def keychron_link_cache_key(dev):
+    return f"keychron-link:{dev.desc.vid:04x}:{dev.pid:04x}:{dev.serial}"
+
+def read_cache():
+    try:
+        with open(cache_path(), "r") as file:
+            data = json.load(file)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+def write_cache(cache):
+    temporary = None
+    try:
+        path = cache_path()
+        temporary = f"{path}.{os.getpid()}.tmp"
+        with open(temporary, "w") as file:
+            json.dump(cache, file, sort_keys=True)
+        os.replace(temporary, path)
+    except OSError as e:
+        debug(f"cache write failed: {e}")
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+# The Keychron Link pushes its battery only on connect/wake, and a helper run
+# that starts after the wake will never see it. A small detached listener owns
+# the event interface between runs and keeps the cache current; the helper is
+# then a fast cache read instead of a multi-second listen.
+def keychron_link_lock_path():
+    return os.path.join(cache_dir(), "keychron-link.lock")
+
+def keychron_link_listener_running():
+    try:
+        with open(keychron_link_lock_path(), "a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+def start_keychron_listener(dev):
+    if keychron_link_listener_running():
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--keychron-listen",
+             dev.devpath, keychron_link_cache_key(dev)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+        )
+        debug(f"{dev.desc.name}: started battery listener ({dev.devpath})")
+    except OSError as e:
+        debug(f"{dev.desc.name}: could not start battery listener: {e}")
+
+def update_cache_entry(key, updates):
+    cache = read_cache()
+    entry = cache.get(key)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry.update(updates)
+    cache[key] = entry
+    write_cache(cache)
+    return entry
+
+# Parses one pushed 0x54 report and stores it when it is a battery frame.
+def keychron_link_record_event(key, buf):
+    status = _keychron_link_parse({KEYCHRON_LINK_EVENT_REPORT: buf})
+    if status is KEEP_READING:
+        return False
+    update_cache_entry(key, {
+        "percentage": status["percentage"],
+        "charging": status["charging"],
+        "updated": time.time(),
+        "connected": True,
+    })
+    return True
+
+# Detached listener mode: owns the event interface, resolves the paired mouse
+# once a minute (the receiver answers while it sleeps), and writes the cache
+# atomically. Exits when the receiver goes away or after its lifetime cap;
+# the next widget poll starts a new one.
+def keychron_link_listen(event_path, cache_key):
+    lock_file = None
+    fd = None
+    try:
+        lock_file = open(keychron_link_lock_path(), "a+")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, BlockingIOError):
+        if lock_file is not None:
+            lock_file.close()
+        return
+
+    try:
+        name = os.path.basename(event_path)
+        parsed = parse_uevent(f"/sys/class/hidraw/{name}/device/uevent")
+        slot_path = None
+        if parsed is not None:
+            vid, pid, _, _, phys = parsed
+            slot_path = sibling_hidraw_path(phys, vid, pid, KEYCHRON_LINK_SLOT_IFACE)
+
+        fd = os.open(event_path, os.O_RDONLY | os.O_NONBLOCK)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        deadline = time.monotonic() + KEYCHRON_LINK_LISTENER_LIFETIME_SEC
+        last_slot = 0.0
+
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if slot_path is not None and now - last_slot >= 30:
+                slot = keychron_link_slots_at(slot_path)
+                if slot is not None:
+                    mouse_pid, connected = slot
+                    update_cache_entry(cache_key, {
+                        "name": keychron_link_model_name(mouse_pid),
+                        "mouse_pid": f"{mouse_pid:04x}",
+                        "connected": connected,
+                    })
+                last_slot = now
+
+            timeout_ms = int(min(1000, max(0, deadline - now) * 1000))
+            events = poller.poll(timeout_ms)
+            if not events:
+                continue
+            for _, revents in events:
+                if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    return
+                if not (revents & select.POLLIN):
+                    continue
+                try:
+                    buf = os.read(fd, HID_BUFFER_SIZE)
+                except OSError:
+                    return
+                if not buf:
+                    return
+                if buf[0] == KEYCHRON_LINK_EVENT_REPORT:
+                    keychron_link_record_event(cache_key, buf)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if lock_file is not None:
+            lock_file.close()
+
+# Builds the widget entry from the listener's cache. A missing percentage means
+# the mouse has not woken since the listener started; the next poll will see it.
+def keychron_link_entry(dev):
+    cache = read_cache()
+    key = keychron_link_cache_key(dev)
+    entry = cache.get(key)
+    if not isinstance(entry, dict):
+        entry = {}
+
+    if not can_open(dev.devpath, os.O_RDONLY):
+        return {
+            "name": entry.get("name", dev.desc.name),
+            "serial": dev.serial,
+            "blocked": True,
+            "vid": f"{dev.desc.vid:04x}",
+            "pid": f"{dev.pid:04x}",
+            "unblock_command": udev_unblock_command(dev.desc.vid),
+            "deviceType": dev.desc.device_type.value,
+        }
+
+    start_keychron_listener(dev)
+    if entry.get("percentage") is None:
+        debug(f"{dev.desc.name}: waiting for the first battery event")
+        return None
+    return {
+        "name": entry.get("name", "Keychron Link mouse"),
+        "serial": dev.serial,
+        "percentage": entry["percentage"],
+        "charging": entry.get("charging"),
+        "deviceType": dev.desc.device_type.value,
+    }
+
 # Goes through /sys/class/hidraw* and collects all known interfaces
 def find_devices():
     # One entry per physical device: several of its hidraw nodes can match
@@ -871,10 +1269,28 @@ def find_devices():
             serial = phys or name
 
         devpath = f"/dev/{name}"
+        # The slot interface may outrank the event interface, but the battery
+        # is only pushed to the event node, so always read that one.
+        if isinstance(desc.source, KeychronLinkSchema):
+            event_path = sibling_hidraw_path(phys, vid, pid, KEYCHRON_LINK_EVENT_IFACE)
+            if event_path:
+                devpath = event_path
         debug(f"{devpath}: reading {desc.name} {vid:04x}:{pid:04x} "
               f"(iface {iface}, usage pages {[hex(p) for p in sorted(usage_pages)] or 'not read'})")
         best[key] = (rank, FoundDevice(devpath, serial, desc, pid, variant.source or desc.source))
     return [best[key][1] for key in sorted(best)]
+
+# True when the node can be opened for the given access level. Unlike
+# is_blocked(), this does not require write access when only reading is needed.
+def can_open(path, flags):
+    try:
+        fd = os.open(path, flags | os.O_NONBLOCK)
+        os.close(fd)
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True
 
 # True when the device is present but its hidraw node can't be opened for the
 # access level the schema needs (missing udev rule). Asleep devices *can* be
@@ -1056,6 +1472,15 @@ def read_transaction_status_hw(dev, schema):
 # utilisation. Returns status dict {"percentage", "charging"} or None.
 def read_status_hw(dev):
     schema = dev.source
+    if isinstance(schema, KeychronLinkSchema):
+        # The battery is a pushed stream report; the schema also carries the
+        # slot-query metadata handled in keychron_link_entry().
+        schema = InputStreamSchema(
+            charge=DataPos(schema.event_report, schema.battery_byte),
+            charge_range=None,
+            status=None,
+            timeout=KEYCHRON_LINK_EVENT_TIMEOUT_SEC,
+        )
     if isinstance(schema, RequestSchema) and schema.transactions:
         return read_transaction_status_hw(dev, schema)
     if isinstance(schema, FeatureReportSchema):
@@ -1174,6 +1599,8 @@ def _simulate():
 # Turns one found device into its JSON dict, or None when it neither reported
 # a battery nor is blocked (e.g. present but asleep).
 def _device_entry(dev):
+    if isinstance(dev.source, KeychronLinkSchema):
+        return keychron_link_entry(dev)
     status = read_status(dev)
     if status is not None:
         return {"name": dev.desc.name, "serial": dev.serial,
@@ -1193,6 +1620,9 @@ def _device_entry(dev):
     return None
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--keychron-listen":
+        keychron_link_listen(sys.argv[2], sys.argv[3])
+        return
     if len(sys.argv) == 5 and sys.argv[1] == "--feature-report":
         try:
             buf = _read_feature_report(sys.argv[2], bytes.fromhex(sys.argv[3]), float(sys.argv[4]))
