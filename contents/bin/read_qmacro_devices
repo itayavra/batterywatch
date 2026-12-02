@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Read EasySMX X10 battery data through the QMacro BLE side channel."""
+import json
+import sys
+import time
+
+SUFFIX = "-0000-1000-8000-00805f9b34fb"
+EXPECTED_MODALIAS = "usb:v05acp0252"
+DEVICE = "org.bluez.Device1"
+ADAPTER = "org.bluez.Adapter1"
+SERVICE = "org.bluez.GattService1"
+CHARACTERISTIC = "org.bluez.GattCharacteristic1"
+MANAGER = "org.freedesktop.DBus.ObjectManager"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+
+
+def take_battery_frame(buffer):
+    while buffer:
+        size = buffer[0]
+        if size < 3:
+            del buffer[0]
+            continue
+        if len(buffer) < size:
+            return None
+        frame = bytes(buffer[:size])
+        del buffer[:size]
+        if size >= 7 and frame[1] == 0x31 and frame[5] <= 100:
+            return frame[5], bool(frame[3])
+    return None
+
+
+def read_devices(Gio, GLib):
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(path, interface, method, parameters=None, timeout=8000):
+        return bus.call_sync("org.bluez", path, interface, method, parameters, None,
+                             Gio.DBusCallFlags.NONE, timeout, None)
+
+    def objects():
+        return call("/", MANAGER, "GetManagedObjects").unpack()[0]
+
+    def candidates(devices):
+        return [(path, properties[DEVICE]) for path, properties in devices.items()
+                if DEVICE in properties and properties[DEVICE].get("Name") == "QMacro"]
+
+    def discover(devices):
+        adapter = next((path for path, properties in devices.items()
+                        if properties.get(ADAPTER, {}).get("Powered")), None)
+        if adapter is None:
+            return []
+        scan_filter = {"Transport": GLib.Variant("s", "le"),
+                       "Pattern": GLib.Variant("s", "QMacro")}
+        call(adapter, ADAPTER, "SetDiscoveryFilter", GLib.Variant("(a{sv})", (scan_filter,)))
+        call(adapter, ADAPTER, "StartDiscovery")
+        try:
+            # Give an awake peripheral time to advertise. Do not retain a
+            # discovery session between widget polls.
+            time.sleep(3)
+            return candidates(objects())
+        finally:
+            call(adapter, ADAPTER, "StopDiscovery")
+
+    def read_battery(path, devices):
+        service = next((p for p, properties in devices.items()
+                        if p.startswith(path + "/")
+                        and properties.get(SERVICE, {}).get("UUID") == "0000ff00" + SUFFIX), None)
+        if service is None:
+            return None
+        chars = {properties[CHARACTERISTIC]["UUID"]: (p, properties[CHARACTERISTIC]["Flags"])
+                 for p, properties in devices.items()
+                 if p.startswith(service + "/") and CHARACTERISTIC in properties}
+        tx = chars.get("0000ff01" + SUFFIX)
+        rx = chars.get("0000ff02" + SUFFIX)
+        if not tx or not rx or not {"notify", "indicate"}.intersection(rx[1]):
+            return None
+        mode = "request" if "write" in tx[1] else "command"
+        if mode == "command" and "write-without-response" not in tx[1]:
+            return None
+
+        loop = GLib.MainLoop()
+        buffer = bytearray()
+        result = None
+
+        def on_notification(_bus, _sender, _path, _interface, _member, parameters, _data):
+            nonlocal result
+            _, changed, _ = parameters.unpack()
+            buffer.extend(changed.get("Value", ()))
+            result = take_battery_frame(buffer)
+            if result is not None:
+                loop.quit()
+
+        def timeout():
+            loop.quit()
+            return GLib.SOURCE_CONTINUE
+
+        subscription = bus.signal_subscribe(
+            "org.bluez", PROPERTIES, "PropertiesChanged", rx[0], CHARACTERISTIC,
+            Gio.DBusSignalFlags.NONE, on_notification, None)
+        notifying = False
+        try:
+            call(rx[0], CHARACTERISTIC, "StartNotify")
+            notifying = True
+            # EasyGamepad docs/protocol.md: first KRLY battery request, no payload.
+            options = {"type": GLib.Variant("s", mode)}
+            call(tx[0], CHARACTERISTIC, "WriteValue",
+                 GLib.Variant("(aya{sv})", ([0x03, 0x31, 0x00], options)))
+            timer = GLib.timeout_add(5000, timeout)
+            try:
+                loop.run()
+            finally:
+                GLib.source_remove(timer)
+            return result
+        finally:
+            bus.signal_unsubscribe(subscription)
+            if notifying:
+                try:
+                    call(rx[0], CHARACTERISTIC, "StopNotify")
+                except GLib.Error:
+                    pass
+
+    devices = objects()
+    found = candidates(devices)
+    if not found:
+        found = discover(devices)
+    readings = []
+    for path, initial in found:
+        modalias = initial.get("Modalias", "").lower()
+        if modalias and not modalias.startswith(EXPECTED_MODALIAS):
+            continue
+        opened = False
+        try:
+            if not initial.get("Connected"):
+                call(path, DEVICE, "Connect")
+                opened = True
+            deadline = time.monotonic() + 6
+            while True:
+                devices = objects()
+                info = devices.get(path, {}).get(DEVICE, {})
+                if info.get("ServicesResolved") or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+            if not info.get("ServicesResolved") or not info.get("Modalias", "").lower().startswith(EXPECTED_MODALIAS):
+                continue
+            result = read_battery(path, devices)
+            if result is not None:
+                percentage, charging = result
+                readings.append({"name": "EasySMX X10", "serial": info["Address"],
+                                 "percentage": percentage, "charging": charging})
+        except GLib.Error as error:
+            print(f"QMacro: {error.message}", file=sys.stderr)
+        finally:
+            if opened:
+                try:
+                    call(path, DEVICE, "Disconnect")
+                except GLib.Error:
+                    pass
+    return readings
+
+
+def main():
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        print("[]")
+        return
+
+    try:
+        result = read_devices(Gio, GLib)
+    except GLib.Error as error:
+        print(f"QMacro: {error.message}", file=sys.stderr)
+        result = []
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()
