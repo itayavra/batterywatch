@@ -779,6 +779,36 @@ def test_azoth_blocked_entry_and_udev_rule_cover_both_variants():
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# Logitech PRO X 2: Centurion feature lookup and battery status
+# ══════════════════════════════════════════════════════════════════════════
+def test_logitech_centurion_resolves_indices_and_decodes_captured_battery():
+    install_razer_scenario(usage_page=0xFFA0)
+    scenario["uevents"]["hidraw5"] = scenario["uevents"]["hidraw5"].replace(
+        "00001532:00000574", "0000046D:00000AF7"
+    )
+    assert rhd.match_device(0x046D, 0x0AF7, 0, {0xFFA0}) is None
+    assert rhd.match_device(0x046D, 0x0AF7, 3, {0xFF13}) is None
+
+    bridge = "51 06 00 00 01 03 00 01"
+    ack = "51 03 00 03 11"
+    feature = "51 0b 00 03 10 00 06 00 00 01 04 00 02"
+    battery = "51 0b 00 03 10 00 06 00 04 01 61 61"
+    for state, charging in (("00", False), ("02", True)):
+        scenario["reply_queue"] = [
+            bytes.fromhex(frame).ljust(64, b"\x00")
+            for frame in (bridge, ack, feature, ack, f"{battery} {state}")
+        ]
+        scenario["write_data"].clear()
+        dev, = rhd.find_devices()
+        assert rhd.read_status(dev) == {"percentage": 97, "charging": charging}
+        assert scenario["write_data"] == [
+            bytes.fromhex(request).ljust(64, b"\x00")
+            for request in ("51 05 00 00 01 00 03", "51 0a 00 03 11 00 05 00 00 01 01 04",
+                            "51 08 00 03 11 00 03 00 04 01")
+        ]
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # Razer Barracuda X Chroma: ordered property requests on report 0x02
 # ══════════════════════════════════════════════════════════════════════════
 def test_razer_profile_uses_the_exact_captured_requests():

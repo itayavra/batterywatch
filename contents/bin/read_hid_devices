@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 from enum import Enum
-from typing import NamedTuple, Callable
+from typing import NamedTuple, Callable, Iterator
 
 TIMEOUT_SEC = 10
 HID_BUFFER_SIZE = 64
@@ -122,7 +122,7 @@ class RequestSchema(NamedTuple):
     timeout:      float = REQUEST_TIMEOUT_SEC     # Max wait for the reply; devices answer in milliseconds
     reply_prefix: bytes | None = None             # Expected reply prefix; None keeps the common report-ID + command echo check
     # Optional ordered exchanges. Empty preserves the legacy one-request path.
-    transactions: tuple[RequestTransaction, ...] = ()
+    transactions: tuple[RequestTransaction, ...] | Callable[[dict[str, bytes]], Iterator[RequestTransaction]] = ()
 
     def rejection_reason(self, buf) -> str | None:
         if len(buf) < 2:
@@ -406,6 +406,62 @@ def _bragi_parse(replies):
     }
 
 
+# Logitech Centurion on the PRO X 2 receiver. Root.getFeature resolves the
+# bridge (0003) and headset battery feature (0104) before querying its status.
+# Protocol reference: Sapd/HeadsetControl PR #593 and HaloBattery providers/logitech_centurion.py.
+def _centurion_read(key, feature, params=b"", *, bridge=None):
+    command = bytes((feature, 0x01)) + params
+    if bridge is None:
+        payload = command
+        prefix = command[:2]
+    else:
+        message = b"\x00" + command
+        payload = bytes((bridge, 0x11)) + len(message).to_bytes(2, "big") + message
+        prefix = bytes((bridge, 0x10))
+
+    request = (bytes((0x51, len(payload) + 1, 0)) + payload).ljust(64, b"\x00")
+
+    def validate(report):
+        if len(report) != 64 or report[2] != 0 or not 1 < report[1] <= 62:
+            return "invalid Centurion frame"
+        data = report[3:2 + report[1]]
+        if not data.startswith(prefix):
+            return "unrelated Centurion frame"
+        if bridge is not None:
+            # A receiver ACK has function 0x11. Only 0x10 carries the headset reply.
+            if (len(data) < 7 or int.from_bytes(data[2:4], "big") != len(data) - 4
+                    or data[4:7] != b"\x00" + command[:2]):
+                return "unrelated or malformed headset reply"
+            data = data[7:]
+        else:
+            data = data[2:]
+        if len(data) < 3:
+            return "truncated Centurion reply"
+        return None
+
+    return RequestTransaction(key, request, 0x51, validate)
+
+
+def _centurion_battery_transactions(replies):
+    yield _centurion_read("bridge", 0, b"\x00\x03")
+    bridge = replies["bridge"][5]
+    if not 0 < bridge < 0xff:
+        return
+    yield _centurion_read("battery_feature", 0, b"\x01\x04", bridge=bridge)
+    battery_feature = replies["battery_feature"][10]
+    if not 0 < battery_feature < 0xff:
+        return
+    yield _centurion_read("battery", battery_feature, bridge=bridge)
+
+
+def _centurion_battery_status(replies):
+    report = replies.get("battery")
+    if report is None or report[10] > 100:
+        return None
+    state = report[12]
+    return {"percentage": report[10], "charging": {0: False, 1: True, 2: True, 3: False}.get(state)}
+
+
 KNOWN_DEVICES = [
     Device(
         name="Keychron M5",
@@ -582,6 +638,19 @@ KNOWN_DEVICES = [
         ),
         parse=_bragi_parse,
     ),
+    Device(
+        name="Logitech G PRO X 2 LIGHTSPEED",
+        device_type=DeviceType.HEADSET,
+        vid=0x046d,
+        variants=(DeviceVariant(0x0af7, 3, 0xffa0),),
+        source=RequestSchema(
+            charge=DataPos(0x51, 10),
+            charge_range=None,
+            status=None,
+            transactions=_centurion_battery_transactions,
+        ),
+        parse=_centurion_battery_status,
+    ),
 ] + _glorious_mice()
 
 # PIDs whose variants select the battery node by report-descriptor usage page.
@@ -731,7 +800,7 @@ def match_device(vid, pid, iface, usage_pages=None):
         if vid != dev.vid:
             continue
         for variant in dev.variants:
-            if pid != variant.pid:
+            if pid != variant.pid or (variant.iface is not None and iface != variant.iface):
                 continue
             # usage_page variants select the node by its report-descriptor page.
             # Only reached once vid/pid already matched a registered variant, so
@@ -745,9 +814,6 @@ def match_device(vid, pid, iface, usage_pages=None):
                         return dev, variant
                 elif variant.usage_page in usage_pages:
                     return dev, variant
-                continue
-            # iface = None in a variant means any interface contains batt data
-            if variant.iface is not None and iface != variant.iface:
                 continue
             return dev, variant
     return None
@@ -988,7 +1054,10 @@ def read_transaction_status_hw(dev, schema):
         poller.register(fd, select.POLLIN)
         replies = {}
 
-        for transaction in schema.transactions:
+        transactions = schema.transactions
+        if callable(transactions):
+            transactions = transactions(replies)
+        for transaction in transactions:
             try:
                 debug(f"{dev.desc.name}: write {hexbuf(transaction.request)} "
                       f"({len(transaction.request)} bytes) [{transaction.key}]")
