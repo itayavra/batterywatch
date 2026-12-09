@@ -779,6 +779,62 @@ def test_azoth_blocked_entry_and_udev_rule_cover_both_variants():
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# Logitech PRO X 2: Centurion feature lookup and battery status
+# ══════════════════════════════════════════════════════════════════════════
+def test_logitech_centurion_resolves_indices_and_decodes_captured_battery():
+    install_razer_scenario(usage_page=0xFFA0)
+    scenario["uevents"]["hidraw5"] = scenario["uevents"]["hidraw5"].replace(
+        "00001532:00000574", "0000046D:00000AF7"
+    )
+    assert rhd.match_device(0x046D, 0x0AF7, 0, {0xFFA0}) is None
+    assert rhd.match_device(0x046D, 0x0AF7, 3, {0xFF13}) is None
+
+    # Captured payloads with the software ID echoes updated for BatteryWatch.
+    bridge = "51 06 00 00 05 03 00 01"
+    feature = "51 0b 00 03 10 00 06 00 00 06 04 00 02"
+    battery = "51 0b 00 03 10 00 06 00 04 07 61 61"
+    dev, = rhd.find_devices()
+
+    def queue_frames(*frames):
+        scenario["reply_queue"] = [
+            bytes.fromhex(frame).ljust(64, b"\x00") for frame in frames
+        ]
+        scenario["write_data"].clear()
+
+    for state, charging in (("00", False), ("02", True)):
+        queue_frames("51 06 00 00 01 09 00 01", bridge,
+                     "51 03 00 03 16", "51 0b 00 03 10 00 06 00 00 05 09 00 01",
+                     feature, "51 03 00 03 17", f"{battery} {state}")
+        assert rhd.read_status(dev) == {"percentage": 97, "charging": charging}
+        assert scenario["write_data"] == [
+            bytes.fromhex(request).ljust(64, b"\x00")
+            for request in ("51 05 00 00 05 00 03", "51 0a 00 03 16 00 05 00 00 06 01 04",
+                            "51 08 00 03 17 00 03 00 04 07")
+        ]
+
+    for frames, expected_writes in (
+        (("51 06 00 00 05 00 00 00",), 1),
+        ((bridge, "51 0b 00 03 10 00 06 00 00 06 ff 00 00"), 2),
+        ((bridge, feature, "51 0b 00 03 10 00 06 00 04 07 65 65 00"), 3),
+        (("51 05 00 ff 00 05 06", bridge), 1),
+        ((bridge, "51 05 00 ff 03 16 06", feature), 2),
+        ((bridge, "51 0a 00 03 10 00 05 00 ff 00 06 01", feature), 2),
+    ):
+        queue_frames(*frames)
+        assert rhd.read_status(dev) is None
+        assert len(scenario["write_data"]) == expected_writes
+        if frames[-1] in (bridge, feature):
+            assert scenario["reply_queue"] == [bytes.fromhex(frames[-1]).ljust(64, b"\x00")]
+
+    def incomplete_transactions(replies):
+        yield rhd._centurion_read("bridge", 0, 0x05, b"\x00\x03")
+
+    queue_frames(bridge)
+    incomplete_schema = dev.source._replace(transactions=incomplete_transactions)
+    assert rhd.read_transaction_status_hw(dev, incomplete_schema) is None
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # Razer Barracuda X Chroma: ordered property requests on report 0x02
 # ══════════════════════════════════════════════════════════════════════════
 def test_razer_profile_uses_the_exact_captured_requests():
