@@ -1459,6 +1459,26 @@ def test_sc2_stream_read():
 # ══════════════════════════════════════════════════════════════════════════
 # Glorious (feature-report transport)
 # ══════════════════════════════════════════════════════════════════════════
+def test_model_i2_passive_packet():
+    for level in (0, 98, 99, 100):
+        for state in (0, 1):
+            assert rhd._model_i2_packet(bytes([6, 251, level, state, 0, 0, 0, 0, 0])) == {
+                "percentage": level, "charging": None}
+    for packet in (b"", bytes([6, 251, 99]), bytes([6, 250, 99, 0]),
+                   bytes([5, 251, 99, 0]), bytes([6, 251, 101, 0])):
+        assert rhd._model_i2_packet(packet) is None
+
+
+def test_model_i2_passive_interface_only():
+    desc, variant = rhd.match_device(0x093A, 0x821D, 1, set())
+    assert isinstance(variant.source, rhd.InputStreamSchema)
+    assert not rhd.needs_write(variant.source)
+    assert rhd.match_device(0x093A, 0x821D, 0, {0xFF01}) is None
+    desc, variant = rhd.match_device(0x093A, 0x821A, 0, {0xFF01})
+    assert isinstance(desc.source, rhd.FeatureReportSchema)
+    assert variant.source is None
+
+
 def test_glorious_reads_battery_over_feature_reports():
     install_glorious_scenario()
     set_glorious_reply(pct=42)
