@@ -32,6 +32,7 @@ PlasmoidItem {
         SolaarProvider {}
         HIDDevicesProvider {}
         BluezProvider {}
+        QMacroProvider {}
         UPowerProvider {}
     }
 
