@@ -78,7 +78,15 @@ PlasmoidItem {
     // ═══════════════════════════════════════════════════════════════════════
 
     // Merged devices from all providers
-    property var realDevices: DeviceUtils.mergeDevices(providers.devicesByPriority())
+    // Providers hand over a fresh array on every poll. Replacing realDevices
+    // only when the serialized readings change stops the Repeaters from
+    // destroying and recreating every row each poll, which leaks memory in
+    // plasmashell. The snapshot is taken at merge time, so providers that
+    // update a device object in place are still detected.
+    readonly property var mergedDevices: DeviceUtils.mergeDevices(providers.devicesByPriority())
+    readonly property string devicesSnapshot: JSON.stringify(mergedDevices)
+    property var realDevices: []
+    onDevicesSnapshotChanged: realDevices = mergedDevices
     property var hiddenDevices: []
     property var notificationMutedDevices: []
     property var notifiedLowBattery: ({})
@@ -267,6 +275,7 @@ PlasmoidItem {
     Component.onCompleted: {
         loadHiddenDevices();
         loadNotificationMutedDevices();
+        realDevices = mergedDevices;
         updatesReady = true;
     }
 
