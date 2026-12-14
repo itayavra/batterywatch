@@ -78,7 +78,17 @@ PlasmoidItem {
     // ═══════════════════════════════════════════════════════════════════════
 
     // Merged devices from all providers
-    property var realDevices: DeviceUtils.mergeDevices(providers.devicesByPriority())
+    // Providers hand over a fresh array on every poll. Keeping the previous
+    // array while nothing changed stops the Repeaters from destroying and
+    // recreating every row each poll, which leaks memory in plasmashell.
+    property var mergedDevices: DeviceUtils.mergeDevices(providers.devicesByPriority())
+    property var realDevices: []
+    onMergedDevicesChanged: syncRealDevices()
+
+    function syncRealDevices() {
+        if (!DeviceUtils.sameDevices(realDevices, mergedDevices))
+            realDevices = mergedDevices;
+    }
     property var hiddenDevices: []
     property var notificationMutedDevices: []
     property var notifiedLowBattery: ({})
@@ -267,6 +277,7 @@ PlasmoidItem {
     Component.onCompleted: {
         loadHiddenDevices();
         loadNotificationMutedDevices();
+        syncRealDevices();
         updatesReady = true;
     }
 

@@ -10,6 +10,10 @@
 ### Changed
 - **Translation catalogs synced for the new settings** — the notification, update-check and HeadsetControl strings are now in every catalog, and German is fully translated (contributed by @LookforFPS, PR #73)
 
+### Fixed
+- **plasmashell memory growth** — providers hand over a new device array on every poll, so the popup and tray Repeaters destroyed and recreated every row every couple of seconds, growing plasmashell's memory without bound over long sessions. The merged list is now only replaced when a reading actually changes
+- **`Unable to assign [undefined] to bool` log flood** — `DeviceRow.hasMultipleBatteries` evaluated to `undefined` for devices without a `batteries` list
+
 ### Contributors
 - @LookforFPS — translation catalog refresh and German translations (PR #73)
 

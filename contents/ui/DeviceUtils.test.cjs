@@ -300,3 +300,15 @@ test('every built-in test device passes validateDevice', () => {
         assert.deepEqual(validateDevice(device), [], `test device ${device.name}`);
     }
 });
+
+test('sameDevices ignores fresh arrays and functions with identical readings', () => {
+    const a = [dev('AA', 'Mouse', { disconnect: () => 1 })];
+    const b = [dev('AA', 'Mouse', { disconnect: () => 2 })];
+    assert.equal(context.sameDevices(a, b), true);
+    assert.equal(context.sameDevices([], []), true);
+});
+
+test('sameDevices detects changed readings and added devices', () => {
+    assert.equal(context.sameDevices([dev('AA', 'Mouse')], [dev('AA', 'Mouse', { percentage: 49 })]), false);
+    assert.equal(context.sameDevices([dev('AA', 'Mouse')], [dev('AA', 'Mouse'), dev('BB', 'Keyboard')]), false);
+});

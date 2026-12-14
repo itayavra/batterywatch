@@ -25,7 +25,7 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 0
 
-    property bool hasMultipleBatteries: device.batteries && device.batteries.length > 1
+    property bool hasMultipleBatteries: !!(device.batteries && device.batteries.length > 1)
 
     Item {
         Layout.fillWidth: true
