@@ -123,12 +123,6 @@ function mergeDevices(deviceProviders) {
     return merged;
 }
 
-// True when two merged lists carry the same readings. Functions such as the
-// disconnect action are skipped by JSON and are tied to the same identity.
-function sameDevices(a, b) {
-    return JSON.stringify(a) === JSON.stringify(b);
-}
-
 // Flattened tray entries: one per visible device, or one per tray-worthy
 // battery of a multi-battery device.
 function buildTrayItems(devices, hidden) {
